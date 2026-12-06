@@ -3,22 +3,16 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
 import pygame as pg
 
-from game.core.registry import BOARDS, DICE, SHOP
+from game.core.registry import BOARDS, DICE, SHOP, TILE_KINDS
 
 W, H = 1440, 960
 GOLD, INK, MUTED = "#d6b66b", "#ede4d3", "#b9afbd"
-
-BOARD_LABELS: dict[str, str] = {
-    "basic": "운명의 길 · 기본 보드",
-    "casino": "카지노 보드 (CASH 승부)",
-    "angel_devil": "천사와 악마 보드",
-    "turf_war": "땅따먹기 보드 (2:2)",
-}
 
 
 @dataclass(frozen=True)
@@ -31,7 +25,7 @@ class MenuChoice:
 
 
 class Menu:
-    def __init__(self) -> None:
+    def __init__(self, prev: MenuChoice | None = None, error: str = "") -> None:
         self.window = pg.display.set_mode((1200, 800), pg.RESIZABLE)
         pg.display.set_caption("WowDiceGame | THE DIVINE COVENANT")
         self.canvas = pg.Surface((W, H))
@@ -43,8 +37,11 @@ class Menu:
         self.address = ""
         self.count = 2
         self.board_ids = list(BOARDS.keys()) or ["basic"]
+        # 보드 이름은 콘텐츠의 Board.name (없으면 id)
+        self.board_names = {bid: BOARDS[bid]().name or bid for bid in self.board_ids}
         self.board_idx = 0
         self.tab = 0
+        self.codex_page = 0
         self.focus: str | None = None
         self.error = ""
         self.buttons: list[tuple[pg.Rect, object]] = []
@@ -52,6 +49,18 @@ class Menu:
         self.mouse = (0.0, 0.0)
         self.result: MenuChoice | None = None
         self.running = True
+        # 대기 화면 (run_waiting)
+        self.wait_title = ""
+        self.wait_status: Callable[[], str] = lambda: ""
+        self.cancelled = False
+        if prev is not None:  # 접속 실패 후 돌아왔을 때: 입력값 그대로, 같은 화면, 오류 문구
+            self.page = prev.mode
+            self.nickname = prev.nickname
+            self.address = prev.address or ""
+            self.count = prev.player_count or self.count
+            if prev.board in self.board_ids:
+                self.board_idx = self.board_ids.index(prev.board)
+        self.error = error
         for y in range(H):
             pg.draw.line(
                 self.background, (21 + y * 5 // H, 23 - y * 6 // H, 37 - y * 5 // H), (0, y), (W, y)
@@ -98,15 +107,7 @@ class Menu:
         serif: bool = False,
         bold: bool = False,
     ) -> None:
-        key = (size, serif, bold)
-        if key not in self.fonts:
-            names = (
-                "batang,applemyungjo,nanum myeongjo,noto serif cjk kr,unbatang,malgungothic"
-                if serif
-                else "malgungothic,applegothic,nanumgothic,noto sans cjk kr,undotum"
-            )
-            self.fonts[key] = pg.font.SysFont(names, size, bold=bold)
-        img = self.fonts[key].render(str(value), True, color)
+        img = self._font(size, serif, bold).render(str(value), True, color)
         self.canvas.blit(img, img.get_rect(center=(x, y)) if center else (x, y))
 
     def box(
@@ -179,6 +180,17 @@ class Menu:
                 self.button((450, 300 + i * 112, 540, 90), label, action, sub, i == 0)
             self.text("주사위를 굴려 당신의 운명을 결정하세요.", 720, 850, 24, GOLD, True, True)
             return
+        if self.page == "waiting":
+            self.title(self.wait_title, "잠시만 기다려 주세요")
+            self.box((300, 300, 840, 330))
+            self.text(self.wait_status(), 720, 400, 30, INK, True, bold=True)
+            dots = "·" * (1 + pg.time.get_ticks() // 400 % 3)
+            self.text(dots, 720, 460, 40, GOLD, True)
+            self.text(
+                "ESC 또는 아래 버튼을 누르면 취소하고 메뉴로 돌아갑니다", 720, 540, 22, MUTED, True
+            )
+            self.button((500, 685, 440, 70), "취소", "cancel")
+            return
         if self.page in ("host", "join"):
             host = self.page == "host"
             self.title(
@@ -199,7 +211,7 @@ class Menu:
                     )
                 self.text("BOARD", 350, 610, 22, GOLD)
                 cur_bid = self.board_ids[self.board_idx]
-                b_label = BOARD_LABELS.get(cur_bid, cur_bid)
+                b_label = self.board_names.get(cur_bid, cur_bid)
                 b_rect = pg.Rect(610, 592, 480, 56)
                 self.box(b_rect, "#282433", GOLD if b_rect.collidepoint(self.mouse) else "#88734f")
                 self.text(f"{b_label} ▸", b_rect.centerx, b_rect.centery, 21, INK, center=True)
@@ -214,60 +226,143 @@ class Menu:
                 self.text(self.error, 720, 805, 22, "#e5a2aa", True)
         else:
             self.title("CODEX", "운명의 기록서")
-            for i, label in enumerate(("CASH", "주사위", "효과", "게임 규칙")):
+            for i, label in enumerate(("칸", "주사위", "효과", "게임 규칙")):
                 self.button((60 + i * 330, 240, 315, 62), label, ("tab", i), primary=i == self.tab)
             self.codex()
         self.button((500, 850, 440, 60), "시작 화면으로 돌아가기", "home")
 
+    def _font(self, size: int, serif: bool = False, bold: bool = False) -> pg.font.Font:
+        key = (size, serif, bold)
+        if key not in self.fonts:
+            names = (
+                "batang,applemyungjo,nanum myeongjo,noto serif cjk kr,unbatang,malgungothic"
+                if serif
+                else "malgungothic,applegothic,nanumgothic,noto sans cjk kr,undotum"
+            )
+            self.fonts[key] = pg.font.SysFont(names, size, bold=bold)
+        return self.fonts[key]
+
+    def wrap(self, text: str, size: int, width: int) -> list[str]:
+        """width 안에 들어가게 글자 단위로 줄을 나눈다"""
+        font = self._font(size)
+        lines: list[str] = []
+        cur = ""
+        for ch in text:
+            if cur and font.size(cur + ch)[0] > width:
+                lines.append(cur)
+                cur = ch.lstrip()
+            else:
+                cur += ch
+        if cur:
+            lines.append(cur)
+        return lines
+
+    def entries(self, items: list[tuple[str, str, str]], per_page: int, desc_lines: int) -> None:
+        """도감 한 쪽: (제목, 보조 설명, 본문) 목록을 두 줄 칸에 나눠 그리고, 넘치면 쪽을 나눈다"""
+        pages = max(1, -(-len(items) // per_page))
+        self.codex_page = min(self.codex_page, pages - 1)
+        rows = -(-per_page // 2)
+        row_h = 400 // rows
+        shown = items[self.codex_page * per_page : (self.codex_page + 1) * per_page]
+        for i, (title, sub, desc) in enumerate(shown):
+            x = 140 + (i % 2) * 610
+            y = 350 + (i // 2) * row_h
+            self.text(title, x, y, 24, GOLD, bold=True)
+            if sub:
+                self.text(sub, x + 14 + self._font(24, bold=True).size(title)[0], y + 6, 17, MUTED)
+            for k, line in enumerate(self.wrap(desc, 18, 560)[:desc_lines]):
+                self.text(line, x, y + 36 + k * 25, 18)
+        if pages > 1:
+            self.text(f"{self.codex_page + 1} / {pages}", 1180, 768, 20, MUTED, True)
+            self.button((1080, 750, 60, 40), "◀", ("page", -1))
+            self.button((1220, 750, 60, 40), "▶", ("page", 1))
+
     def codex(self) -> None:
-        lucky = DICE["lucky_d6"]()
-        basic = DICE["basic_d6"]()
-        boost = next(e for e in lucky.effects if e.id == "core:boost")
-        even = next(e for s in lucky.sides for e in s.effects if e.id == "core:coin_on_even")
-        cost, amount = boost.int_param("cost"), boost.int_param("amount")
-        price = SHOP["lucky_d6"]
-        bonus = even.int_param("amount")
-        if self.tab == 1:
-            for i, (die, title) in enumerate(((basic, "기본 주사위"), (lucky, "행운의 주사위"))):
-                x = 70 + i * 660
-                self.box((x, 330, 640, 475))
-                r = pg.Rect(x + 260, 355, 120, 120)
-                self.box(r, "#51446e" if i else "#393747", GOLD)
-                for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1), (0, 0)):
-                    pg.draw.circle(
-                        self.canvas, "#f0dfb4", (r.centerx + dx * 32, r.centery + dy * 32), 8
-                    )
-                self.text(title, x + 320, 520, 34, GOLD, True, True)
-                self.text(die.id.upper(), x + 320, 562, 20, MUTED, True)
-                self.text("눈금 : " + ", ".join(str(s.value) for s in die.sides), x + 35, 610, 24)
-                self.text("짝수 보너스 · 부스트" if i else "특수 효과 없음", x + 35, 665, 24)
-                self.text(f"구매 가격 : {price} CASH" if i else "기본 지급", x + 35, 745, 25, GOLD)
-            return
+        """도감. 내용은 전부 콘텐츠(registry)에서 읽어 온다"""
         self.box((100, 330, 1240, 475))
-        if self.tab == 0:
-            sections = [
-                ("획득", "코인 타일에 도착하면 2 CASH를 획득합니다."),
-                ("주사위 구매", f"행운의 주사위 구매에 {price} CASH를 사용합니다."),
-                ("효과 사용", f"부스트를 사용할 때 {cost} CASH를 소비합니다."),
+        if self.tab == 0:  # 칸
+            items = [
+                (t.name or tid, "", t.desc)
+                for tid, t in TILE_KINDS.items()
+                if t.name and not tid.startswith("wdc:ladder>")
             ]
-        elif self.tab == 2:
-            sections = [
-                ("짝수 보너스", f"짝수 눈금이 나오면 {bonus} CASH를 획득합니다."),
-                ("부스트", f"{cost} CASH를 지불하면 다음 굴림 결과가 +{amount} 증가합니다."),
-                ("사용 조건", "턴당 1회 사용 가능하며 다음 굴림까지 효과가 유지됩니다."),
-            ]
-        else:
-            sections = [
-                ("이동", "주사위를 굴려 나온 눈금만큼 이동합니다."),
-                ("행동", "가능한 효과를 사용하거나 주사위를 구매하고 턴을 종료합니다."),
-                ("승리", "가장 먼저 도착 지점에 도달한 플레이어가 승리합니다."),
-            ]
-        for i, (title, desc) in enumerate(sections):
-            y = 365 + i * 140
-            self.text(title, 145, y, 30, GOLD, serif=True, bold=True)
-            self.text(desc, 145, y + 52, 25)
-            if i < 2:
-                pg.draw.line(self.canvas, "#61513f", (145, y + 108), (1295, y + 108))
+            items.append(
+                (
+                    "사다리",
+                    "",
+                    "멈추면 사다리로 이어진 칸으로 순간이동합니다. 칸 위에 ↑번호로 표시됩니다.",
+                )
+            )
+            self.entries(items, per_page=8, desc_lines=2)
+        elif self.tab == 1:  # 주사위
+            items: list[tuple[str, str, str]] = []
+            for die_id, make in DICE.items():
+                die = make()
+                price = (
+                    f"{SHOP[die_id]} CASH"
+                    if die_id in SHOP
+                    else "제단에서만"
+                    if die_id == "salomon"
+                    else "처음 지급"
+                )
+                faces = " ".join(str(side.value) for side in die.sides)
+                talents = " / ".join(f"{e.name}: {e.desc}" for e in die.effects) or "특수 효과 없음"
+                items.append((die.name or die_id, f"{price} · 눈 {faces}", talents))
+            self.entries(items, per_page=6, desc_lines=3)
+        elif self.tab == 2:  # 효과
+            seen: dict[str, tuple[str, str, str]] = {}
+            for make in DICE.values():
+                die = make()
+                for e in [*die.effects, *(e for side in die.sides for e in side.effects)]:
+                    seen.setdefault(e.id, (e.name, "", e.desc))
+            self.entries(list(seen.values()), per_page=8, desc_lines=2)
+        else:  # 게임 규칙
+            self.entries(
+                [
+                    (
+                        "이동",
+                        "",
+                        "주사위를 굴려 나온 눈만큼 앞으로 갑니다. 도착 칸에 가장 먼저 닿으면 승리!",
+                    ),
+                    (
+                        "칸",
+                        "",
+                        "멈춘 칸의 효과가 발동합니다. 칸에 마우스를 올리면 효과를 볼 수 있어요.",
+                    ),
+                    (
+                        "주사위 구매",
+                        "",
+                        "굴린 뒤 턴당 한 번, CASH로 주사위를 삽니다. 새 주사위 능력은 바로 쓸 수 있어요.",
+                    ),
+                    (
+                        "효과 사용",
+                        "",
+                        "주사위 능력 중 버튼이 생기는 것은 원할 때 씁니다. 상대를 고르는 능력도 있어요.",
+                    ),
+                    (
+                        "선택지",
+                        "",
+                        "투자·유혹·갈림길·저주 칸은 그 턴 안에 버튼으로 고릅니다. 안 고르면 기본값.",
+                    ),
+                    (
+                        "상태 효과",
+                        "",
+                        "휴식, 투자 회수, 계약의 대가는 다음 차례에 적용됩니다. 주사위를 바꿔도 남아요.",
+                    ),
+                    (
+                        "신과 악마",
+                        "",
+                        "신의 주사위는 나를 돕고, 악마의 주사위는 상대를 방해합니다.",
+                    ),
+                    (
+                        "살로몬",
+                        "",
+                        "제단 칸에 10 CASH 이상으로 멈추면 강제로 계약해 살로몬의 주사위를 얻습니다.",
+                    ),
+                ],
+                per_page=8,
+                desc_lines=2,
+            )
 
     def activate(self, action: object) -> None:
         self.error = ""
@@ -276,12 +371,17 @@ class Menu:
         if isinstance(action, tuple):
             if action[0] == "count" and isinstance(action[1], int):
                 self.count = action[1]
+            elif action[0] == "page" and isinstance(action[1], int):
+                self.codex_page = max(0, self.codex_page + action[1])
             elif isinstance(action[1], int):
                 self.tab = action[1]
+                self.codex_page = 0
         elif action == "next_board":
             self.board_idx = (self.board_idx + 1) % len(self.board_ids)
         elif action == "exit":
             self.running = False
+        elif action == "cancel":
+            self.cancelled = True
         elif action == "submit":
             name = self.nickname.strip()
             address = self.address.strip()
@@ -353,13 +453,51 @@ class Menu:
         return self.result
 
 
-def run_menu() -> MenuChoice | None:
+def run_menu(prev: MenuChoice | None = None, error: str = "") -> MenuChoice | None:
     """Call on main thread. Return host/join settings or None on exit.
 
     Caller owns network connection, waiting and Game.new; no networking here.
+    prev/error: 접속에 실패해서 돌아왔을 때, 입력했던 값과 보여줄 오류 문구
     """
     pg.init()
     try:
-        return Menu().run()
+        return Menu(prev, error).run()
+    finally:
+        pg.quit()
+
+
+def run_waiting(title: str, status: Callable[[], str], done: Callable[[], bool]) -> bool:
+    """접속·참가자 대기 화면. done()이 True가 되면 True, 사용자가 취소하면 False.
+    실제 기다리는 일(네트워크)은 다른 스레드에서 하고, 여기서는 화면만 그린다."""
+    pg.init()
+    try:
+        menu = Menu()
+        menu.page, menu.wait_title, menu.wait_status = "waiting", title, status
+        while not done():
+            w, h = menu.window.get_size()
+            scale = min(w / W, h / H)
+            dw, dh = max(1, int(W * scale)), max(1, int(H * scale))
+            ox, oy = (w - dw) // 2, (h - dh) // 2
+            menu.mouse = (
+                (pg.mouse.get_pos()[0] - ox) / scale,
+                (pg.mouse.get_pos()[1] - oy) / scale,
+            )
+            menu.draw()
+            for e in pg.event.get():
+                if e.type == pg.QUIT or (e.type == pg.KEYDOWN and e.key == pg.K_ESCAPE):
+                    menu.cancelled = True
+                elif e.type == pg.MOUSEBUTTONDOWN and e.button == 1:
+                    p = ((e.pos[0] - ox) / scale, (e.pos[1] - oy) / scale)
+                    for r, action in menu.buttons:
+                        if r.collidepoint(p):
+                            menu.activate(action)
+                            break
+            if menu.cancelled:
+                return False
+            menu.window.fill("#141620")
+            menu.window.blit(pg.transform.smoothscale(menu.canvas, (dw, dh)), (ox, oy))
+            pg.display.flip()
+            menu.clock.tick(30)
+        return True
     finally:
         pg.quit()

@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-import colorsys
+import functools
 import math
 import random
-import zlib
-from typing import Any, Protocol
+from typing import Protocol
 
 import pygame as pg
 
 from game.core.actions import Action, Buy, EndTurn, RollDice, UseActive
+from game.core.effect import Effect
 from game.core.game import Game, IllegalAction
-from game.core.registry import SHOP, TILE_KINDS
+from game.core.log import LogEntry
+from game.core.registry import DICE, SHOP, TILE_KINDS
+from game.core.state import Player
 
 W, H = 1440, 960
 BG = "#141620"
@@ -28,11 +30,6 @@ TEAM_NAMES: dict[str, str] = {"red": "빨강팀", "blue": "파랑팀"}
 ZONE_COLOR = "#f5cd5f"
 ZONE_REVERSE = "#b96ef0"
 
-TILE_INFO: dict[str, tuple[str, str]] = {
-    "core:normal": ("일반 타일", "특별한 효과가 없는 기본 칸입니다."),
-    "core:coin": ("황금 타일 · 코인 획득", "이 칸에 멈추면 2 CASH를 획득합니다."),
-}
-
 
 class Transport(Protocol):
     my_pid: str
@@ -41,8 +38,76 @@ class Transport(Protocol):
     def receive(self) -> list[Action]: ...
 
 
+@functools.cache
 def die_name(die_id: str) -> str:
-    return {"basic_d6": "기본 주사위", "lucky_d6": "행운의 주사위"}.get(die_id, die_id)
+    """주사위 이름 (콘텐츠의 Die.name)"""
+    make = DICE.get(die_id)
+    return (make().name if make else "") or die_id
+
+
+@functools.cache
+def _effect_names() -> dict[str, str]:
+    """효과 id → 이름. 주사위 효과와 플레이어 상태 효과를 모두 모은다"""
+    names: dict[str, str] = {}
+    stack: list[type[Effect]] = [Effect]
+    while stack:  # 불러온 모든 Effect 하위 클래스
+        cls = stack.pop()
+        if cls.id and cls.name:
+            names[cls.id] = cls.name
+        stack += cls.__subclasses__()
+    return names
+
+
+def effect_name(effect_id: str) -> str:
+    return _effect_names().get(effect_id, effect_id)
+
+
+_SHOWN_WHEN_HIDDEN = {"turn_start", "rolled", "moved", "bought", "die_replaced", "used", "win"}
+"""벨로스의 환영을 가진 상대의 기록 중 다른 플레이어 화면에 보여주는 것 (나머지는 위치가 드러나서 숨김)"""
+
+_YES_NO = {
+    "accepted": ("계약 수락", "계약 거절"),
+    "passed": ("심판 통과", "심판 실패"),
+    "paid": ("지불", "낼 돈이 없음"),
+    "appeared": ("살로몬 강림", "자격 부족"),
+}
+_WORDS = {
+    "left": "왼쪽 길",
+    "right": "오른쪽 길",
+    "move": "한 번 더 이동",
+    "rest": "아무 일도 없음",
+    "blessing": "축복",
+    "time": "시간",
+    "judgment": "심판",
+    "erosion": "침식",
+}
+
+
+def event_text(d: dict[str, int | str], names: dict[str, str]) -> str:
+    """콘텐츠 칸의 event 로그를 한 줄로. 예: 운명의 주사위 · 눈 5"""
+    kind = str(d.get("event", ""))
+    tk = TILE_KINDS.get(kind)
+    parts = [tk.name if tk is not None and tk.name else kind]
+    for key, value in d.items():
+        if key == "event":
+            continue
+        if key in _YES_NO:
+            parts.append(_YES_NO[key][0 if int(value) else 1])
+        elif str(value) in _WORDS:
+            parts.append(_WORDS[str(value)])
+        elif key in ("roll", "mine"):
+            parts.append(f"눈 {value}")
+        elif key in ("amount", "bet", "result"):
+            parts.append(f"{value} CASH")
+        elif key == "dest":
+            parts.append(f"{value}번 칸으로")
+        elif key == "steps":
+            parts.append(f"{value}칸")
+        elif key in ("other", "victim", "receiver"):
+            parts.append(names.get(str(value), str(value)))
+        elif isinstance(value, str) and value:
+            parts.append(value)
+    return " · ".join(parts)
 
 
 def action_label(game: Game, action: Action) -> str:
@@ -53,45 +118,30 @@ def action_label(game: Game, action: Action) -> str:
     if isinstance(action, Buy):
         return f"{die_name(action.die_id)} 구매 / {SHOP[action.die_id]} CASH"
     if isinstance(action, UseActive):
-        effect = game.current_player().die.effects[action.effect_index]
-        target = "" if action.target is None else f" > {action.target}"
-        return f"{effect.name} 사용{target}"
+        effect = game.current_player().all_effects()[action.effect_index]
+        nick = {p.pid: p.nickname for p in game.players}
+        if action.target is None:
+            return f"{effect.name} 사용"
+        if str(action.target) in nick:
+            return f"{effect.name} > {nick[str(action.target)]}"
+        return f"{effect.name} · {action.target}"  # 선택지 (예: 악마의 유혹 · 수락)
     return str(action)
 
 
-def _as_rgb(value: Any) -> tuple[int, int, int] | None:
-    try:
-        r, g, b = (int(c) for c in value)
-        return (max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
-    except (TypeError, ValueError):
-        return None
-
-
 def _tile_visual(kind: str) -> tuple[tuple[int, int, int], str]:
-    if kind == "core:normal":
-        return (45, 44, 58), ""
-    if kind == "core:coin":
-        return (81, 70, 47), "CASH"
+    """칸 배경색과 칸 위 글자 (콘텐츠의 TileKind.color / label)"""
     tk = TILE_KINDS.get(kind)
-    col = _as_rgb(getattr(tk, "color", None)) if tk is not None else None
-    lbl = getattr(tk, "label", None) if tk is not None else None
-    if col is None:
-        r, g, b = colorsys.hsv_to_rgb((zlib.crc32(kind.encode()) % 360) / 360, 0.35, 0.34)
-        col = (int(r * 255), int(g * 255), int(b * 255))
-    if not isinstance(lbl, str):
-        lbl = kind.split(":")[-1]
-    return col, lbl
+    if tk is None:
+        return (45, 44, 58), kind.split(":")[-1]
+    return tk.color, tk.label
 
 
 def _tile_tooltip(kind: str) -> tuple[str, str]:
-    if kind in TILE_INFO:
-        return TILE_INFO[kind]
+    """툴팁 제목과 설명 (콘텐츠의 TileKind.name / desc)"""
     tk = TILE_KINDS.get(kind)
-    if tk is not None:
-        name = getattr(tk, "name", None) or getattr(tk, "label", None) or kind
-        desc = getattr(tk, "desc", None) or (tk.__doc__ or "").strip()
-        return str(name), str(desc) if desc else "특수 효과가 발동하는 칸입니다."
-    return kind, "특수 칸입니다."
+    if tk is None:
+        return kind, "특수 칸입니다."
+    return tk.name or kind, tk.desc or "특수 효과가 발동하는 칸입니다."
 
 
 def _wrap(font: pg.font.Font, text: str, max_w: int) -> list[str]:
@@ -127,6 +177,13 @@ class Screen:
         self.value: int | None = None
         self.roll_until = 0
         self.visual_rng = random.Random()
+        # 벨로스의 환영: 상대 화면에서만 말을 가짜 위치에 그린다 (게임 상태는 그대로, 보이는 것만)
+        self.fake_offset: dict[str, int] = {}
+        """pid → (보이는 위치 - 실제 위치)"""
+        self.fake_roll: set[str] = set()
+        self.frozen_coins: dict[str, int] = {}
+        """pid → 상대 화면에 멈춰 보이는 CASH (벨로스를 쥔 순간의 값)"""
+        """방금 숨겨진 굴림을 한 pid. 다음 이동을 가짜 칸 수로 보여준다"""
         self.messages: list[str] = []
         self.buttons: list[tuple[pg.Rect, Action]] = []
         self.error = ""
@@ -185,26 +242,103 @@ class Screen:
         pg.draw.rect(self.canvas, color, rect, border_radius=radius)
         pg.draw.rect(self.canvas, border, rect, width, border_radius=radius)
 
+    def shown_pos(self, p: Player) -> int:
+        """화면에 그릴 위치. 벨로스를 가진 상대는 가짜 위치, 그 밖에는 실제 위치.
+        벨로스를 놓거나 게임이 끝나면 실제 위치로 돌아온다"""
+        if not self._hidden_roll(p.pid) or self.game.winner is not None:
+            self.fake_offset.pop(p.pid, None)
+            return p.pos
+        shown = p.pos + self.fake_offset.get(p.pid, 0)
+        return max(0, min(self.game.board.goal - 1, shown))
+
+    def shown_coins(self, p: Player) -> int:
+        """화면에 보일 CASH. 벨로스를 가진 상대는 벨로스를 쥔 순간의 값에서 멈춰 보인다"""
+        if not self._hidden_roll(p.pid) or self.game.winner is not None:
+            self.frozen_coins.pop(p.pid, None)
+            return p.coins
+        return self.frozen_coins.setdefault(p.pid, p.coins)
+
+    def _die_ability(self, entry: LogEntry) -> bool:
+        """used 기록이 주사위 능력이면 True (칸에서 받은 선택지·유물이면 False)"""
+        roller = next((p for p in self.game.players if p.pid == entry.pid), None)
+        return roller is not None and any(
+            e.id == entry.data.get("effect") for e in roller.die.effects
+        )
+
+    def _hidden_roll(self, pid: str | None) -> bool:
+        """벨로스의 환영을 가진 상대의 굴림이면 True (이동 칸 수를 숨긴다)"""
+        roller = next((p for p in self.game.players if p.pid == pid), None)
+        return (
+            roller is not None
+            and pid != self.net.my_pid
+            and any(e.id == "wdc:illusion" for e in roller.die.effects)
+        )
+
     def collect_logs(self) -> None:
         names = {p.pid: p.nickname for p in self.game.players}
         for entry in self.game.log[self.log_index :]:
             d = entry.data
             name = names.get(entry.pid or "", "")
             k = entry.kind
+            if k == "illusion_roll":  # 벨로스로 굴린 굴림: 그 시점 기준으로 숨긴다
+                if entry.pid != self.net.my_pid:
+                    self.fake_roll.add(entry.pid or "")
+                continue
             if k == "rolled":
                 self.face, self.value = int(d["face"]), int(d["value"])
                 self.roll_until = pg.time.get_ticks() + 650 if self.log_index else 0
-                msg = f"주사위 {self.face} / 이동값 {self.value}"
+                if entry.pid in self.fake_roll:  # 벨로스의 환영: 상대에게는 이동 칸 수를 숨긴다
+                    self.value = None
+                    msg = f"주사위 {self.face} / 이동값 ?"
+                else:
+                    msg = f"주사위 {self.face} / 이동값 {self.value}"
+            elif k == "moved" and (entry.pid in self.fake_roll or self._hidden_roll(entry.pid)):
+                # 벨로스를 가진 상대의 이동(굴림·사다리·순간이동 모두): 실제와 다른 칸 수만큼 움직인 것처럼
+                self.fake_roll.discard(entry.pid or "")
+                real = int(d["end"]) - int(d["start"])
+                fake = self.visual_rng.choice([n for n in range(1, 8) if n != real])
+                pid = entry.pid or ""
+                self.fake_offset[pid] = self.fake_offset.get(pid, 0) + fake - real
+                msg = "어딘가로 이동했다"
             elif k == "moved":
                 msg = f"{d['start']}번 → {d['end']}번 칸"
             elif k == "coins":
                 msg = f"CASH {int(d['delta']):+d} (잔액 {d['total']})"
+            elif k == "turn_end":
+                self.fake_roll.discard(entry.pid or "")
+                continue
             elif k == "turn_start":
                 msg = "턴 시작"
             elif k == "bought":
                 msg = f"{die_name(str(d['die']))} 구매"
             elif k == "used":
-                msg = f"{d['effect']} 효과 사용"
+                msg = f"{effect_name(str(d['effect']))} 사용"
+            elif k == "die_replaced":
+                msg = f"주사위가 {die_name(str(d['die']))}(으)로 바뀜"
+            elif k == "event":
+                if self._hidden_roll(entry.pid):  # 위치가 드러나는 값은 빼고
+                    d = {key: v for key, v in d.items() if key not in ("dest", "steps")}
+                msg = event_text(d, names)
+            elif k == "talent":
+                msg = f"{effect_name(str(d['talent']))} 발동"
+                if d.get("exempt"):
+                    msg += " (악마의 주사위라 면제)"
+                if "victim" in d:
+                    msg += f" → {names.get(str(d['victim']), d['victim'])}"
+            elif k == "chose":
+                msg = f"{effect_name(str(d['effect']))} · {d['choice']}"
+            elif k == "status_added":
+                msg = f"상태 효과: {effect_name(str(d['effect']))}"
+            elif k == "prophecy":  # 예언 결과는 쓴 사람에게만
+                if entry.pid != self.net.my_pid:
+                    continue  # 상대에게는 "예언 사용"만 보인다
+                msg = f"예언: 다음 굴림은 {d['value']}칸 (눈 {d['face']})"
+            elif k in ("time_rewind", "fate_rewrite"):
+                title = "시간 역행" if k == "time_rewind" else "운명 개변"
+                msg = f"{title}: {d['before']} → {d['after']}"
+            elif k == "mimicry":
+                src = names.get(str(d["source"]), d["source"])
+                msg = f"모방: {src}의 주사위로 {d['after']}"
             elif k == "win":
                 msg = "승리!"
             elif k == "tile_changed":
@@ -229,12 +363,18 @@ class Screen:
                 team = str(d.get("team", ""))
                 self.paint[idx] = team
                 msg = f"{idx}번 칸 점령 ({TEAM_NAMES.get(team, team)})"
+            elif k == "salomon" and self._hidden_roll(entry.pid):
+                continue  # 벨로스를 가진 상대: 제단 위치가 드러나니 연출도 숨긴다
             elif k == "salomon":
                 self.salomon_msg = str(d.get("desc", "72악마의 지배자, 살로몬이 강림했습니다!"))
                 self.salomon_until = pg.time.get_ticks() + 2600 if self.log_index else 0
                 msg = f"[살로몬] {self.salomon_msg}"
             else:
                 continue
+            if self._hidden_roll(entry.pid) and (
+                k not in _SHOWN_WHEN_HIDDEN or (k == "used" and not self._die_ability(entry))
+            ):
+                continue  # 벨로스를 가진 상대: 위치가 드러나는 메시지(캐시, 칸 효과·선택지 등)는 숨긴다
             self.messages.append(f"{name}: {msg}" if name else msg)
         self.log_index = len(self.game.log)
         self.messages = self.messages[-50:]
@@ -271,6 +411,7 @@ class Screen:
         cols, rows = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
         dx, dy = min(92, 920 // cols), min(136, 390 // rows)
         tw, th = dx - 6, min(98, dy - 10)
+        small = min(tw, th) < 48  # 칸이 많은 보드(나선 71칸 등): 번호만 작게, 글자·아이콘 생략
         centers = [
             (
                 529 + (2 * (t.pos[0] - min(xs)) - cols + 1) * dx // 2,
@@ -279,7 +420,7 @@ class Screen:
             for t in tiles
         ]
         if len(centers) > 1:
-            pg.draw.lines(self.canvas, "#786544", False, centers, 6)
+            pg.draw.lines(self.canvas, "#786544", False, centers, 3 if small else 6)
 
         self.tile_rects = []
         hovered: int | None = None
@@ -323,14 +464,26 @@ class Screen:
                 edge = "#f3d999"
                 border_w = 2
 
-            self.box(r, base_rgb, edge, 6, border_w)
-            pg.draw.line(self.canvas, edge, (r.x + 7, r.y + 2), (r.right - 7, r.y + 2))
-            self.text(
-                "출발" if start else "도착" if end else str(i), x, r.y + 20, 17, INK, center=True
-            )
+            self.box(r, base_rgb, edge, 3 if small else 6, border_w)
+            if small:
+                self.text(
+                    "출발" if start else "도착" if end else str(i), x, y, 11, INK, center=True
+                )
+            else:
+                pg.draw.line(self.canvas, edge, (r.x + 7, r.y + 2), (r.right - 7, r.y + 2))
+                self.text(
+                    "출발" if start else "도착" if end else str(i),
+                    x,
+                    r.y + 20,
+                    17,
+                    INK,
+                    center=True,
+                )
 
             sy = y + 9
-            if coin and not end:
+            if small:
+                pass  # 칸 이름은 마우스를 올리면 툴팁으로 보인다
+            elif coin and not end:
                 pg.draw.circle(self.canvas, GOLD, (x, sy), 13, 2)
                 for k in range(8):
                     a = k * math.pi / 4
@@ -351,18 +504,22 @@ class Screen:
                     2,
                 )
 
-            occupants = [j for j, p in enumerate(g.players) if p.pos == i]
+            occupants = [j for j, p in enumerate(g.players) if self.shown_pos(p) == i]
             for k, j in enumerate(occupants):
-                px = x + (2 * (k % 2) - 1) * 13 if len(occupants) > 1 else x
-                py = y + 19 + (k // 2) * 19 if len(occupants) > 2 else y + 18
-                pg.draw.circle(self.canvas, "#171620", (px, py), 11)
-                pg.draw.circle(self.canvas, COLORS[j % 4], (px, py), 9)
+                if small:  # 칸 네 귀퉁이에 작은 말
+                    px, py = x + (2 * (k % 2) - 1) * 7, y + (2 * (k // 2) - 1) * 7
+                    outer, inner = 6, 5
+                else:
+                    px = x + (2 * (k % 2) - 1) * 13 if len(occupants) > 1 else x
+                    py = y + 19 + (k // 2) * 19 if len(occupants) > 2 else y + 18
+                    outer, inner = 11, 9
+                pg.draw.circle(self.canvas, "#171620", (px, py), outer)
+                pg.draw.circle(self.canvas, COLORS[j % 4], (px, py), inner)
                 pid = g.players[j].pid
                 ring = TEAM_COLORS.get(self.teams.get(pid, ""), (237, 228, 211))
-                pg.draw.circle(self.canvas, ring, (px, py), 9, 2 if pid in self.teams else 1)
+                pg.draw.circle(self.canvas, ring, (px, py), inner, 2 if pid in self.teams else 1)
 
-        self.text("◇ 일반 타일", 68, 620, 18, MUTED)
-        self.text("황금 타일 · 코인 획득", 220, 620, 18, GOLD)
+        self.text("칸에 마우스를 올리면 칸 이름과 효과가 보여요", 68, 620, 18, MUTED)
         if self.zone is not None:
             z_txt = f"◆ 구역 활성화 ({self.zone[0]}~{self.zone[1]}번" + (
                 " / 반전)" if self.zone[2] else ")"
@@ -441,9 +598,17 @@ class Screen:
             self.text(str(i + 1), 1101, y + 46, 25, INK, center=True)
             team_tag = f" [{TEAM_NAMES[self.teams[p.pid]]}]" if p.pid in self.teams else ""
             self.text(f"{p.nickname}{team_tag}", 1140, y + 9, 21, INK, max_width=230)
-            self.text(f"{p.coins} CASH", 1140, y + 39, 18, GOLD)
+            self.text(f"{self.shown_coins(p)} CASH", 1140, y + 39, 18, GOLD)
+            if p.status:  # 휴식, 투자 회수, 계약의 대가 같은 상태 효과
+                states = " · ".join(e.name for e in p.status)
+                self.text(states, 1250, y + 42, 14, "#c9a6e8", max_width=125)
             self.text(
-                f"{p.pos}번 칸  /  {die_name(p.die.id)}", 1140, y + 65, 14, MUTED, max_width=230
+                f"{self.shown_pos(p)}번 칸  /  {die_name(p.die.id)}",
+                1140,
+                y + 65,
+                14,
+                MUTED,
+                max_width=230,
             )
 
         self.box((38, 682, 254, 242), "#1e1c28", "#81704e", 9)

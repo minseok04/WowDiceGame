@@ -3,12 +3,16 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from game.core.actions import Action, Buy, EndTurn, RollDice, UseActive
 from game.core.log import LogEntry
 from game.core.registry import BOARDS, DICE, SHOP, TILE_KINDS
 from game.core.rng import Rng
 from game.core.state import Board, Phase, Player
+
+if TYPE_CHECKING:
+    from game.core.effect import Effect
 
 
 class IllegalAction(Exception):
@@ -82,12 +86,23 @@ class Game:
                 self.win(p)
                 return
             if i < steps - 1 and not is_teleport:
-                for effect in p.die.effects:
+                for effect in p.all_effects():
                     effect.on_pass(self, p, p.pos)
                 if self.winner is not None:
                     return
         self.add_log("moved", p, start=start, end=p.pos, teleport=int(is_teleport))
         self._land(p)
+
+    def add_status(self, p: Player, effect: Effect) -> None:
+        """플레이어에게 상태 효과를 붙인다. 주사위 효과처럼 훅이 불리고, 액티브면 버튼도 생긴다"""
+        p.status.append(effect)
+        self.add_log("status_added", p, effect=effect.id)
+
+    def remove_status(self, p: Player, effect: Effect) -> None:
+        """상태 효과를 뗀다. 보통 효과가 자기 일을 마치고 스스로 부른다"""
+        if any(e is effect for e in p.status):
+            p.status = [e for e in p.status if e is not effect]
+            self.add_log("status_removed", p, effect=effect.id)
 
     def replace_die(self, p: Player, die_id: str) -> None:
         """die_id 주사위로 통째로 교체. 옛 주사위 효과의 기록은 사라진다."""
@@ -103,7 +118,7 @@ class Game:
 
         내 턴이 아니거나 게임이 끝났으면 []
         ROLL: RollDice, UseActive들
-        ACTION: UseActive들, Buy들, EndTurn
+        ACTION: UseActive들, Buy들(턴당 한 번), EndTurn
         """
         p = self.current_player()
         if p.pid != pid or self.phase == Phase.END:
@@ -111,13 +126,14 @@ class Game:
         actions: list[Action] = []
         if self.phase == Phase.ROLL:
             actions.append(RollDice(pid))
-        for i, effect in enumerate(p.die.effects):
+        for i, effect in enumerate(p.all_effects()):
             for target in effect.targets(self, p):
                 actions.append(UseActive(pid, i, target))
         if self.phase == Phase.ACTION:
-            for die_id, price in SHOP.items():
-                if die_id != p.die.id and p.coins >= price:
-                    actions.append(Buy(pid, die_id))
+            if not self._bought_this_turn(p):  # 구매는 턴당 한 번
+                for die_id, price in SHOP.items():
+                    if die_id != p.die.id and p.coins >= price:
+                        actions.append(Buy(pid, die_id))
             actions.append(EndTurn(pid))
         return actions
 
@@ -130,7 +146,8 @@ class Game:
         if isinstance(action, RollDice):
             side = self.rng.choice(p.die.sides)
             value = side.value
-            for effect in p.die.effects + side.effects:  # 주사위 효과 → 나온 면 효과 순
+            # 주사위 효과 → 나온 면 효과 → 상태 효과 순. 휴식·추가 주사위 같은 상태 효과가 마지막에 적용된다
+            for effect in p.die.effects + side.effects + p.status:
                 value = effect.modify_roll(self, p, value)
             self.add_log("rolled", p, face=side.value, value=value)
             self.move(p, max(0, value))
@@ -138,7 +155,7 @@ class Game:
                 self.phase = Phase.ACTION
 
         elif isinstance(action, UseActive):
-            effect = p.die.effects[action.effect_index]
+            effect = p.all_effects()[action.effect_index]
             self.add_log("used", p, effect=effect.id)
             effect.use(self, p, action.target)
 
@@ -149,7 +166,7 @@ class Game:
             self.add_log("bought", p, die=action.die_id, price=price)
 
         elif isinstance(action, EndTurn):
-            for effect in p.die.effects:
+            for effect in p.all_effects():
                 effect.on_turn_end(self, p)
             self.add_log("turn_end", p, turn=self.turn)
             self.current = (self.current + 1) % len(self.players)
@@ -164,8 +181,16 @@ class Game:
             effects = [[e.id, e.params, e.state] for e in p.die.effects]
             for side in p.die.sides:
                 effects += [[e.id, e.params, e.state] for e in side.effects]
+            status = [[e.id, e.params, e.state] for e in p.status]
             players.append(
-                {"pid": p.pid, "coins": p.coins, "pos": p.pos, "die": p.die.id, "effects": effects}
+                {
+                    "pid": p.pid,
+                    "coins": p.coins,
+                    "pos": p.pos,
+                    "die": p.die.id,
+                    "effects": effects,
+                    "status": status,
+                }
             )
         data = {
             "turn": self.turn,
@@ -180,16 +205,24 @@ class Game:
 
     # ── 내부 ──
 
+    def _bought_this_turn(self, p: Player) -> bool:
+        for e in reversed(self.log):
+            if e.pid == p.pid and e.kind == "turn_start":
+                return False
+            if e.pid == p.pid and e.kind == "bought":
+                return True
+        return False
+
     def _start_turn(self) -> None:
         self.phase = Phase.ROLL
         p = self.current_player()
         self.add_log("turn_start", p, turn=self.turn)
-        for effect in p.die.effects:
+        for effect in p.all_effects():
             effect.on_turn_start(self, p)
 
     def _land(self, p: Player) -> None:
         self.add_log("landed", p, tile=p.pos)
-        for effect in p.die.effects:
+        for effect in p.all_effects():
             effect.on_land(self, p, p.pos)
         if self.winner is not None:
             return

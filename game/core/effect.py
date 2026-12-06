@@ -2,7 +2,7 @@
 게임에서 발생하는 여러 효과를 정의함
 다른 효과를 만드려면 이걸 상속해서 구현하면 됨 (content/effects.py 참고)
 이때 이하를 참고할 것
-1) 상태는 Game의 효과용 API(add_coins, move, replace_die, add_log)로만 바꿀 것
+1) 상태는 Game의 효과용 API(add_coins, move, replace_die, add_status, remove_status, add_log)로만 바꿀 것
 2) Player나 Board 필드를 직접 대입 ㄴㄴ
 3) 난수는 g.rng만 써야 함 (p2p니까 난수가 서로 다 다르면 개망함)
 4) 게임 중 기억할 값은 self.state에. 전역 변수, 클래스 변수 ㄴㄴ
@@ -72,6 +72,15 @@ class TileKind:
     """칸 종류. 플레이어가 이 칸에 멈추면 그 플레이어의 효과 on_land 다음에 호출된다."""
 
     id: ClassVar[str] = ""
+    # ── UI 표시용 (UI는 이 값들을 그대로 읽는다) ──
+    name: str = ""
+    """툴팁 제목. 예: 행운의 캐시"""
+    desc: str = ""
+    """툴팁 설명. 플레이어가 읽을 문장"""
+    label: str = ""
+    """칸 위에 작게 쓰는 글자 (4글자 이내 추천)"""
+    color: tuple[int, int, int] = (45, 44, 58)
+    """칸 배경색 (어두운 UI 배경 위라 어두운 색 추천)"""
 
     def on_land(self, g: Game, player: Player) -> None:
         """기본은 아무 일도 없음"""

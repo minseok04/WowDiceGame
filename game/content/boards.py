@@ -7,6 +7,9 @@
 check_board()로 확인할 수 있다.
 """
 
+import functools
+from collections.abc import Callable
+
 from game.content.tiles import LADDER_PREFIX
 from game.core.state import Board, Tile
 
@@ -33,6 +36,21 @@ LEGEND: dict[str, str] = {
     "M": "wdc:event_mischief",
     "S": "wdc:salomon_altar",
 }
+
+
+def _named(name: str) -> Callable[[Callable[[], Board]], Callable[[], Board]]:
+    """보드 함수에 UI(메뉴)에 보일 이름을 붙인다. 예: @_named("세계 · 40칸")"""
+
+    def wrap(make: Callable[[], Board]) -> Callable[[], Board]:
+        @functools.wraps(make)
+        def named() -> Board:
+            board = make()
+            board.name = name
+            return board
+
+        return named
+
+    return wrap
 
 
 def check_board(board: Board) -> None:
@@ -135,6 +153,7 @@ def _spiral(layout: str, size: int) -> Board:
 
 
 # 예시 보드
+@_named("운명의 길 · 기본 보드")
 def basic_board() -> Board:
     tiles: list[Tile] = []
     for i in range(30):
@@ -145,6 +164,7 @@ def basic_board() -> Board:
     return Board(tiles)
 
 
+@_named("세계 · 40칸")
 def wdc_world() -> Board:
     """WDC 기본 보드. 40칸, 캐시와 이벤트가 골고루. 중반에 살로몬의 제단"""
     return _snake(
@@ -157,6 +177,7 @@ def wdc_world() -> Board:
     )
 
 
+@_named("천상 · 30칸")
 def wdc_heaven() -> Board:
     """천상. 30칸, 캐시와 축복이 넘치는 평화로운 보드"""
     return _snake(
@@ -168,6 +189,7 @@ def wdc_heaven() -> Board:
     )
 
 
+@_named("심연 · 36칸 나선")
 def wdc_abyss() -> Board:
     """심연. 36칸 나선(6×6), 계약과 유혹, 장난투성이. 정중앙 직전에 살로몬의 제단"""
     return _spiral(
@@ -182,6 +204,7 @@ def wdc_abyss() -> Board:
     )
 
 
+@_named("질주 · 15칸")
 def wdc_sprint() -> Board:
     """단판 테스트용. 15칸짜리 짧은 보드에 이벤트를 몰아넣음"""
     return _snake(". F X R M E r T C j L S J t .", width=5)
@@ -200,11 +223,12 @@ _HELIX_PATH: list[tuple[int, int]] = [
 # fmt: on
 
 
+@_named("나선(DNA) · 71칸 사다리")
 def wdc_helix() -> Board:
     """나선(DNA) 보드. 71칸, 사다리 7개
     아래 가운데 출발 → 아래 고리 → 지그재그 가닥 두 번 → 허리 → 위 고리 오른쪽 → 꼭대기 가운데 도착
     오른쪽 긴 사다리(25 → 59)는 그림의 오른쪽 세로 사다리"""
-    return _route(
+    board = _route(
         waypoints=_HELIX_PATH,
         layout="""
         . H c l H F c t j c
@@ -217,3 +241,9 @@ def wdc_helix() -> Board:
         """,
         ladder_map={1: 16, 4: 13, 25: 59, 31: 41, 38: 47, 51: 66, 57: 63},
     )
+    # 게임 화면의 보드 영역이 가로로 넓어서(약 920×390) 세로로 긴 그림을 눕혀서 배치한다.
+    # 출발이 왼쪽, 도착이 오른쪽. 90도 회전이라 가로·세로 이웃 관계는 그대로 유지된다.
+    top = max(t.pos[1] for t in board.tiles)
+    board.tiles = [Tile(t.kind, (top - t.pos[1], t.pos[0])) for t in board.tiles]
+    check_board(board)
+    return board

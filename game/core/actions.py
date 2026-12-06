@@ -15,7 +15,7 @@ class RollDice(Action):
 
 @dataclass(frozen=True)
 class UseActive(Action):
-    """액티브 효과 격발 선언. effect_index는 die.effects의 번호"""
+    """액티브 효과 격발 선언. effect_index는 Player.all_effects()의 번호"""
 
     effect_index: int
     target: str | int | None = None
@@ -23,7 +23,7 @@ class UseActive(Action):
 
 @dataclass(frozen=True)
 class Buy(Action):
-    """상점에서 주사위 구매 선언. ACTION phase에서만. 가격은 registry.SHOP"""
+    """상점에서 주사위 구매 선언. ACTION phase에서만, 턴당 한 번. 가격은 registry.SHOP"""
 
     die_id: str
 
